@@ -6,8 +6,13 @@ Phase-2 gates.**
 
 This checklist is the gate between Phase 1 (contract) and Phase 2
 (pairing/connection). It references `docs/PHONE-SERVER-PROTOCOL.md`,
-`docs/PHONE-SERVER-SECURITY.md`, and the normative fixtures under
+`docs/PHONE-SERVER-SECURITY.md`,
+`docs/PHONE-SERVER-PHASE1-TEST-PLAN.md`, and the normative fixtures under
 `docs/fixtures/phoneserver-smooth/v1/`.
+
+Fixture mirror digest on the Smooth side (CHECK with `sort MANIFEST.sha256 |
+sha256sum` in the fixture directory):
+`f0d082f1f942424e52d73eadb0f75c682aa9262270e4f2270e90e7745fe3c6bf`.
 
 ## 1. Contract artifacts (Smooth side — done)
 
