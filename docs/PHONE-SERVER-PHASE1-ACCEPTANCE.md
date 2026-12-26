@@ -31,10 +31,14 @@ UI was added in Phase 1.
 
 Required before Phase 2 implementation starts:
 
-1. Copy `docs/PHONE-SERVER-PROTOCOL.md`, `docs/PHONE-SERVER-SECURITY.md` and
-   the **entire** `docs/fixtures/phoneserver-smooth/v1/` directory
-   byte-for-byte into `AURES-DZ/phone-server` (`my-main`), preserving
-   `MANIFEST.sha256`; verify with `sha256sum -c MANIFEST.sha256`.
+1. Copy `docs/PHONE-SERVER-PROTOCOL.md`, `docs/PHONE-SERVER-SECURITY.md`,
+   `docs/PHONE-SERVER-PHASE1-ACCEPTANCE.md`, `docs/PHONE-SERVER-PHASE1-TEST-PLAN.md`,
+   `scripts/validate_contract_fixtures.py` and the **entire**
+   `docs/fixtures/phoneserver-smooth/v1/` directory byte-for-byte into
+   `AURES-DZ/phone-server` (`my-main`), preserving `MANIFEST.sha256`; verify
+   with `sha256sum -c MANIFEST.sha256` and
+   `python3 scripts/validate_contract_fixtures.py` (expect 719 checks, 0
+   failures).
 2. Add shared fixture validation tests on both sides that load every
    `*.json` fixture, assert the envelope fields, IDs, UTC timestamps, closed
    enums, limits and `record_hash` canonicalization, and assert failure on

@@ -37,6 +37,23 @@ sort MANIFEST.sha256 | sha256sum        # compare this digest on both repos
 The Smooth side records the same digest from its own fixture directory; the
 two digests must match exactly. Any mismatch blocks Phase 2.
 
+### Shared validator (reference implementation)
+
+`scripts/validate_contract_fixtures.py` (stdlib-only, in this repo) is the
+reference implementation of this test plan: copy it byte-for-byte to the same
+path in `AURES-DZ/phone-server` and run from repo root:
+
+```bash
+python3 scripts/validate_contract_fixtures.py
+```
+
+Expected output on this commit set: `719 checks, 0 failure(s)` plus
+`ALL FIXTURES VALID (32/32 manifest OK, ...)`. Exit code must be 0 on both
+repos. It validates manifest hashes, the common envelope, every per-type
+payload (15 validators), the audit-record hash chain, and the negative cases
+in §4. It does **not** implement transports, credentials or any product
+behavior — Phase 2 code must not start from it.
+
 ## 2. Envelope validation tests (all 32 fixtures)
 
 For every fixture:
