@@ -44,7 +44,10 @@ repositories' test suites must load these fixtures as shared contract tests
 - `MANIFEST.sha256` lists SHA-256 of every fixture; mirrors must match it.
 - Fixtures are illustrative, synthetic data. They contain **no real token,
   secret, notification content or personal data**.
-- Fixture filenames map one-to-one to message types (see §5).
+- The 15 core fixtures map one-to-one to the closed message types (§5);
+  additional edge-case fixtures cover denial/revocation/degraded/desktop
+  origin/confirmation/error paths and are listed in the fixture README.
+- Phase-1 acceptance and mirror checklist: `docs/PHONE-SERVER-PHASE1-ACCEPTANCE.md`.
 - A fixture is valid only if it validates against the rules in this document
   and matches the schema/validator implemented by both sides.
 

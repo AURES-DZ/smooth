@@ -28,6 +28,17 @@ Files (one per closed envelope `type`):
 - `audit_record.json` — `AuditRecord`
 - `error.json` — `Error`
 
+Additional edge-case fixtures (same envelope/types):
+
+- `pairing_denied.json` — denied `PairingApproval` (no device, no credential)
+- `device_registration_revoked.json` — revoked `DeviceRegistration` (`revoked_at` set)
+- `heartbeat_degraded.json` — `Heartbeat` in `degraded` state
+- `notification_event_desktop.json` — desktop-origin `NotificationEvent` (`app_only` redaction)
+- `desktop_command_taskbar_restore.json` — `DesktopCommand` with explicit confirmation
+- `command_result_denied.json` — denied `CommandResult` with error object
+- `event_ack_rejected.json` — expired `EventAck`
+- `error_unsupported_protocol.json` — `Error` for unsupported protocol
+
 Rules:
 
 - All data is synthetic; no real token, pairing code, credential, personal
