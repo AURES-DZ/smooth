@@ -15,8 +15,8 @@ This checklist is the gate between Phase 1 (contract) and Phase 2
 |---|---|---|
 | `docs/PHONE-SERVER-PROTOCOL.md` | present | envelope + 15 message types, limits, enums, errors, state machines |
 | `docs/PHONE-SERVER-SECURITY.md` | present | threat model, pairing/credential/privacy/loop/audit/guard/no-inbound-port gates |
-| Golden fixtures (23 JSON) | present | 15 representative + 8 edge-case fixtures, all envelope `type`s covered |
-| `MANIFEST.sha256` | present | `sha256sum -c` = 23/23 OK |
+| Golden fixtures (32 JSON) | present | 15 representative + 17 edge-case/command/audit fixtures, all envelope `type`s covered |
+| `MANIFEST.sha256` | present | `sha256sum -c` = 32/32 OK |
 | Fixture README + mirror contract | present | byte-for-byte mirror requirement to phone-server repo |
 
 No product code, network listener, QR implementation, DPAPI code or Windows

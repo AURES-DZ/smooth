@@ -38,6 +38,15 @@ Additional edge-case fixtures (same envelope/types):
 - `command_result_denied.json` — denied `CommandResult` with error object
 - `event_ack_rejected.json` — expired `EventAck`
 - `error_unsupported_protocol.json` — `Error` for unsupported protocol
+- `desktop_command_status_get.json` — read-only `status.get` command
+- `desktop_command_clear.json` — `notification.clear` command
+- `desktop_command_media_transport.json` — `media.transport` command with confirmation
+- `command_result_unsupported.json` — `CommandResult` for an unsupported action
+- `event_ack_duplicate.json` — duplicate `EventAck`
+- `notification_event_full.json` — `full` mode event with explicit user-forward policy
+- `authorization_scope_revoked.json` — revoked scope object
+- `error_replay_detected.json` — idempotency replay `Error`
+- `audit_record_chained.json` — audit record linked to `audit_record.json` via `prev_hash`
 
 Rules:
 
