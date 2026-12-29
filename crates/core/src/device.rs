@@ -12,7 +12,7 @@ fn payload(raw: &str, kind: &str) -> Result<Value, Error> {
 }
 
 /// A contract timestamp `"YYYY-MM-DDTHH:MM:SSZ"` as epoch seconds.
-fn epoch_secs(stamp: &str) -> Option<i64> {
+pub(crate) fn epoch_secs(stamp: &str) -> Option<i64> {
     let b = stamp.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
         return None;

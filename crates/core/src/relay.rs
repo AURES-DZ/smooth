@@ -3,7 +3,7 @@
 //! rejected. Pure logic from the contract fixtures; no networking and no
 //! Windows-specific storage lives here.
 
-use crate::device::Registration;
+use crate::device::{epoch_secs, Registration};
 use crate::pairing::{Envelope, Error};
 use serde::Deserialize;
 use serde_json::Value;
@@ -230,6 +230,132 @@ impl PhoneError {
     }
 }
 
+/// The outcome of a command, as reported back by the phone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandResult {
+    pub command_id: String,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub dismissed: Option<bool>,
+    pub duration_ms: i64,
+}
+
+impl CommandResult {
+    pub fn parse(raw: &str) -> Result<CommandResult, Error> {
+        let v = payload(raw, "CommandResult")?;
+        #[derive(Deserialize)]
+        struct ResultError {
+            code: String,
+        }
+        #[derive(Deserialize)]
+        struct Payload {
+            command_id: String,
+            status: String,
+            result: Option<Value>,
+            error: Option<ResultError>,
+            duration_ms: i64,
+        }
+        let p: Payload = serde_json::from_value(v).map_err(|_| Error::BadEnvelope)?;
+        Ok(CommandResult {
+            command_id: p.command_id,
+            status: p.status,
+            error_code: p.error.map(|e| e.code),
+            dismissed: p.result.as_ref().and_then(|r| r.get("dismissed")).and_then(|d| d.as_bool()),
+            duration_ms: p.duration_ms,
+        })
+    }
+    pub fn ok(&self) -> bool {
+        self.status == "ok" && self.error_code.is_none()
+    }
+    pub fn denied(&self) -> bool {
+        self.status == "denied"
+    }
+    pub fn unsupported(&self) -> bool {
+        self.status == "unsupported"
+    }
+}
+
+/// A phone snapshot: connectivity, relay and MCP posture at one instant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhoneSnapshot {
+    pub device_id: String,
+    pub captured_at: String,
+    pub stale_after_seconds: i64,
+    pub phone_name: String,
+    pub connectivity: String,
+    pub battery_percent: Option<i64>,
+    pub inbox_unread: i64,
+    pub relay_enabled: bool,
+    pub relay_mode: String,
+    pub mcp_enabled: bool,
+    pub mcp_write_allowed: bool,
+    pub capabilities: Vec<String>,
+}
+
+impl PhoneSnapshot {
+    pub fn parse(raw: &str) -> Result<PhoneSnapshot, Error> {
+        let v = payload(raw, "PhoneSnapshot")?;
+        #[derive(Deserialize)]
+        struct PhoneInfo {
+            name: String,
+        }
+        #[derive(Deserialize)]
+        struct Connectivity {
+            state: String,
+            battery_percent: Option<i64>,
+        }
+        #[derive(Deserialize)]
+        struct Notifications {
+            inbox_unread: i64,
+            relay_enabled: bool,
+            relay_mode: String,
+        }
+        #[derive(Deserialize)]
+        struct Mcp {
+            enabled: bool,
+            write_allowed: bool,
+        }
+        #[derive(Deserialize)]
+        struct Payload {
+            device_id: String,
+            captured_at: String,
+            stale_after_seconds: i64,
+            phone: PhoneInfo,
+            connectivity: Connectivity,
+            notifications: Notifications,
+            mcp: Mcp,
+            capabilities: Vec<String>,
+        }
+        let p: Payload = serde_json::from_value(v).map_err(|_| Error::BadEnvelope)?;
+        Ok(PhoneSnapshot {
+            device_id: p.device_id,
+            captured_at: p.captured_at,
+            stale_after_seconds: p.stale_after_seconds,
+            phone_name: p.phone.name,
+            connectivity: p.connectivity.state,
+            battery_percent: p.connectivity.battery_percent,
+            inbox_unread: p.notifications.inbox_unread,
+            relay_enabled: p.notifications.relay_enabled,
+            relay_mode: p.notifications.relay_mode,
+            mcp_enabled: p.mcp.enabled,
+            mcp_write_allowed: p.mcp.write_allowed,
+            capabilities: p.capabilities,
+        })
+    }
+    /// The snapshot is stale once `stale_after_seconds` passed since capture.
+    pub fn stale(&self, now: &str) -> bool {
+        match (epoch_secs(&self.captured_at), epoch_secs(now)) {
+            (Some(at), Some(n)) => n >= at + self.stale_after_seconds,
+            _ => false,
+        }
+    }
+    /// The phone offers nothing interactive until it reports itself online
+    /// with the relay and MCP posture the user actually enabled.
+    pub fn control_available(&self) -> bool {
+        self.connectivity == "online" && self.capabilities.iter().any(|c| c == "status.read")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +376,10 @@ mod tests {
     const ERR: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/error.json");
     const ERR_REPLAY: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/error_replay_detected.json");
     const ERR_PROTO: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/error_unsupported_protocol.json");
+    const RESULT_OK: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/command_result.json");
+    const RESULT_DENIED: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/command_result_denied.json");
+    const RESULT_UNSUPPORTED: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/command_result_unsupported.json");
+    const SNAPSHOT: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/phone_snapshot.json");
     const NOW: &str = "2026-12-26T14:01:00Z";
     const LATER: &str = "2026-12-26T14:05:30Z";
 
@@ -319,5 +449,26 @@ mod tests {
         assert_eq!(PhoneError::parse(ERR).unwrap().code, "scope_denied");
         assert_eq!(PhoneError::parse(ERR_REPLAY).unwrap().code, "replay_detected");
         assert_eq!(PhoneError::parse(ERR_PROTO).unwrap().code, "unsupported_protocol");
+    }
+
+    #[test]
+    fn command_results_report_their_outcome() {
+        let ok = CommandResult::parse(RESULT_OK).unwrap();
+        assert!(ok.ok() && ok.dismissed == Some(true) && ok.error_code.is_none());
+        let denied = CommandResult::parse(RESULT_DENIED).unwrap();
+        assert!(denied.denied() && denied.error_code.as_deref() == Some("scope_denied"));
+        let unsupported = CommandResult::parse(RESULT_UNSUPPORTED).unwrap();
+        assert!(unsupported.unsupported() && unsupported.error_code.as_deref() == Some("unsupported_type"));
+    }
+
+    #[test]
+    fn a_snapshot_stale_and_safe_by_default() {
+        let s = PhoneSnapshot::parse(SNAPSHOT).unwrap();
+        assert_eq!(s.phone_name, "Pixel Example");
+        assert!(!s.stale("2026-12-26T14:01:20Z"));
+        assert!(s.stale("2026-12-26T14:01:31Z")); // captured 14:01:01 + 30s
+        assert!(!s.relay_enabled && s.relay_mode == "off");
+        assert!(!s.mcp_enabled && !s.mcp_write_allowed);
+        assert!(s.control_available());
     }
 }
