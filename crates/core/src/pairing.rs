@@ -45,7 +45,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[derive(Deserialize)]
-struct Envelope {
+pub(crate) struct Envelope {
     protocol: String,
     #[serde(rename = "type")]
     kind: String,
@@ -56,7 +56,7 @@ struct Envelope {
     payload: serde_json::Value,
 }
 impl Envelope {
-    fn parse(text: &str, kind: &str) -> Result<serde_json::Value, Error> {
+    pub(crate) fn parse(text: &str, kind: &str) -> Result<serde_json::Value, Error> {
         let e: Envelope = serde_json::from_str(text).map_err(|_| Error::BadJson)?;
         if e.protocol != PROTOCOL || e.kind != kind || e.message_id.is_empty() || e.sent_at.is_empty() || e.correlation_id.is_empty() || e.idempotency_key.is_empty() {
             return Err(Error::BadEnvelope);
