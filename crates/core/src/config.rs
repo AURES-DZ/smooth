@@ -333,6 +333,18 @@ pub struct Config {
     pub feeds: Feeds,
     pub ai: Ai,
     pub tools: Tools,
+    pub phone: PhoneCfg,
+}
+
+/// The link to a paired Phone Server. Off until the user pairs a phone, and write stays off
+/// until the versioned routes exist (the Phase-2 gates in `docs/PHONE-SERVER-PHASE1-ACCEPTANCE.md`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhoneCfg {
+    /// Talk to the paired Phone Server at all (its MCP client).
+    pub mcp_enabled: bool,
+    /// Let the phone's MCP calls write. The identity must allow it too.
+    pub mcp_allow_write: bool,
 }
 
 /// Something of Windows another program can stand in for.
@@ -1383,6 +1395,7 @@ impl Config {
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
             tools: section(&t, "tools"),
+            phone: section(&t, "phone"),
         };
         // Up to 0.6 there was one row, and at its end the button for the desktop went to the corner by itself.
         if t.get("bar").is_some_and(|b| b.get("right").is_none()) && c.bar.order.last() == Some(&Island::ShowDesktop) {

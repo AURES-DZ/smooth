@@ -1,0 +1,300 @@
+//! Pairing with a Phone Server, as pure logic: the messages of
+//! `docs/PHONE-SERVER-PROTOCOL.md` (`phoneserver-smooth/v1`) are parsed and checked, and the
+//! pairing state machine is decided here. No network lives here, and nothing connects until
+//! `config::PhoneCfg::mcp_enabled` is turned on by the user.
+//!
+//! The exact QR payload format is still an open Phase-2 decision (acceptance §4), so
+//! [`parse_scanned`] is deliberately narrow: it accepts only a code and its expiry, and
+//! refuses anything carrying a secret.
+
+use crate::config::PhoneCfg;
+use serde::Deserialize;
+use std::fmt;
+
+pub const PROTOCOL: &str = "phoneserver-smooth/v1";
+/// A QR code holds at most this many bytes here (`qr.rs`, lowest error correction).
+const QR_MAX: usize = 858;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    BadJson,
+    BadEnvelope,
+    WrongType,
+    Missing(&'static str),
+    MasterToken,
+    ScopeEscalation,
+    IdMismatch,
+    SecretInQr,
+    BadQr,
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::BadJson => write!(f, "not valid JSON"),
+            Error::BadEnvelope => write!(f, "not a phoneserver-smooth/v1 envelope"),
+            Error::WrongType => write!(f, "unexpected message type"),
+            Error::Missing(what) => write!(f, "missing {what}"),
+            Error::MasterToken => write!(f, "a master token is never accepted"),
+            Error::ScopeEscalation => write!(f, "approved scopes go beyond what was requested"),
+            Error::IdMismatch => write!(f, "the approval answers a different request"),
+            Error::SecretInQr => write!(f, "a pairing code never carries a secret"),
+            Error::BadQr => write!(f, "not a pairing code"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+#[derive(Deserialize)]
+struct Envelope {
+    protocol: String,
+    #[serde(rename = "type")]
+    kind: String,
+    message_id: String,
+    sent_at: String,
+    correlation_id: String,
+    idempotency_key: String,
+    payload: serde_json::Value,
+}
+impl Envelope {
+    fn parse(text: &str, kind: &str) -> Result<serde_json::Value, Error> {
+        let e: Envelope = serde_json::from_str(text).map_err(|_| Error::BadJson)?;
+        if e.protocol != PROTOCOL || e.kind != kind || e.message_id.is_empty() || e.sent_at.is_empty() || e.correlation_id.is_empty() || e.idempotency_key.is_empty() {
+            return Err(Error::BadEnvelope);
+        }
+        Ok(e.payload)
+    }
+}
+fn field<'a>(v: &'a serde_json::Value, key: &'static str) -> Result<&'a serde_json::Value, Error> {
+    v.get(key).filter(|x| !x.is_null()).ok_or(Error::Missing(key))
+}
+fn text(v: &serde_json::Value, key: &'static str) -> Result<String, Error> {
+    field(v, key).and_then(|x| x.as_str().map(str::to_owned).ok_or(Error::Missing(key)))
+}
+fn texts(v: &serde_json::Value, key: &'static str) -> Result<Vec<String>, Error> {
+    field(v, key)?
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+        .filter(|a: &Vec<String>| !a.is_empty())
+        .ok_or(Error::Missing(key))
+}
+/// Both stamps are UTC `…Z` of the same shape, so the later one sorts later.
+fn past(stamp: &str, now: &str) -> bool {
+    stamp.len() >= 20 && stamp.ends_with('Z') && stamp <= now
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairingRequest {
+    pub id: String,
+    pub code: String,
+    pub scopes: Vec<String>,
+    pub expires_at: String,
+}
+impl PairingRequest {
+    pub fn parse(raw: &str) -> Result<PairingRequest, Error> {
+        let p = Envelope::parse(raw, "PairingRequest")?;
+        let desktop = field(&p, "desktop")?;
+        for key in ["name", "platform", "app_id", "device_fingerprint"] {
+            text(desktop, key)?;
+        }
+        text(&p, "client_nonce")?;
+        Ok(PairingRequest { id: text(&p, "pairing_request_id")?, code: text(&p, "pairing_code")?, scopes: texts(&p, "requested_scopes")?, expires_at: text(&p, "expires_at")? })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Credential {
+    pub id: String,
+    pub expires_at: String,
+    pub rotation_due_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PairingState {
+    Approved { device_id: String, credential: Credential, scopes: Vec<String> },
+    Denied,
+    Expired,
+}
+
+/// The answer to a request: only an approval scoped inside what was asked for, carrying a
+/// device credential that is not the master token, is ever accepted.
+pub fn decide(request: &PairingRequest, approval_text: &str, now: &str) -> Result<PairingState, Error> {
+    let p = Envelope::parse(approval_text, "PairingApproval")?;
+    if text(&p, "pairing_request_id")? != request.id {
+        return Err(Error::IdMismatch);
+    }
+    text(&p, "pairing_approval_id")?;
+    let expires_at = text(&p, "expires_at")?;
+    if past(request.expires_at.as_str(), now) || past(expires_at.as_str(), now) {
+        return Ok(PairingState::Expired);
+    }
+    match text(&p, "decision")?.as_str() {
+        "denied" => {
+            if p.get("credential").is_some_and(|c| !c.is_null()) || p.get("device_id").is_some_and(|d| !d.is_null()) {
+                return Err(Error::BadEnvelope);
+            }
+            Ok(PairingState::Denied)
+        }
+        "approved" => {
+            let scopes = texts(&p, "approved_scopes")?;
+            if !scopes.iter().all(|s| request.scopes.contains(s)) {
+                return Err(Error::ScopeEscalation);
+            }
+            let cred = field(&p, "credential")?;
+            if cred.get("is_master_token").and_then(|x| x.as_bool()) == Some(true) {
+                return Err(Error::MasterToken);
+            }
+            Ok(PairingState::Approved {
+                device_id: text(&p, "device_id")?,
+                credential: Credential { id: text(cred, "credential_id")?, expires_at: text(cred, "expires_at")?, rotation_due_at: text(cred, "rotation_due_at")? },
+                scopes,
+            })
+        }
+        _ => Err(Error::BadEnvelope),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpIdentity {
+    pub write_allowed: bool,
+    pub revoked: bool,
+    /// (name, risk) of the scopes that stand.
+    pub scopes: Vec<(String, String)>,
+}
+impl McpIdentity {
+    pub fn parse(raw: &str) -> Result<McpIdentity, Error> {
+        let p = Envelope::parse(raw, "MCPIdentity")?;
+        if p.get("is_master_token").and_then(|x| x.as_bool()) == Some(true) || text(&p, "credential_kind")? != "device_scoped" {
+            return Err(Error::MasterToken);
+        }
+        if text(&p, "issuer")? != "phoneserver" || text(&p, "audience")? != "phoneserver-mcp" {
+            return Err(Error::BadEnvelope);
+        }
+        let scopes = field(&p, "scopes")?
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|s| s.get("revoked_at").is_none_or(|r| r.is_null()))
+                    .filter_map(|s| Some((s.get("name")?.as_str()?.to_owned(), s.get("risk")?.as_str()?.to_owned())))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|a: &Vec<_>| !a.is_empty())
+            .ok_or(Error::Missing("scopes"))?;
+        Ok(McpIdentity {
+            write_allowed: p.get("write_allowed").and_then(|x| x.as_bool()).unwrap_or(false),
+            revoked: p.get("revoked_at").is_some_and(|r| !r.is_null()),
+            scopes,
+        })
+    }
+    /// A write needs every gate open at once: the user turned MCP on, the user allowed
+    /// writes, the phone granted them, and the scope is a standing write scope.
+    pub fn write_scope(&self, cfg: &PhoneCfg, scope: &str) -> bool {
+        cfg.mcp_enabled && cfg.mcp_allow_write && self.write_allowed && !self.revoked && self.scopes.iter().any(|(n, risk)| n == scope && risk == "write")
+    }
+}
+
+/// What a scanned pairing code carries, and no more.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScannedCode {
+    pub pairing_code: String,
+    pub expires_at: Option<String>,
+}
+pub fn parse_scanned(text: &str) -> Result<ScannedCode, Error> {
+    if text.len() > QR_MAX {
+        return Err(Error::BadQr);
+    }
+    let v: serde_json::Value = serde_json::from_str(text.trim()).map_err(|_| Error::BadQr)?;
+    let obj = v.as_object().ok_or(Error::BadQr)?;
+    if obj.keys().any(|k| {
+        let k = k.to_lowercase();
+        k.contains("secret") || k.contains("token") || k.contains("credential") || k.contains("password")
+    }) {
+        return Err(Error::SecretInQr);
+    }
+    let code = obj.get("pairing_code").and_then(|x| x.as_str()).filter(|c| c.starts_with("psc_")).ok_or(Error::BadQr)?;
+    Ok(ScannedCode { pairing_code: code.to_owned(), expires_at: obj.get("expires_at").and_then(|x| x.as_str()).map(str::to_owned) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    const REQUEST: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/pairing_request.json");
+    const APPROVAL: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/pairing_approval.json");
+    const DENIED: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/pairing_denied.json");
+    const IDENTITY: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/mcp_identity.json");
+    const NOW: &str = "2026-12-26T14:01:00Z";
+
+    fn mutated(fixture: &str, change: &str, to: &str) -> String {
+        assert!(fixture.contains(change), "fixture drifted: {change}");
+        fixture.replace(change, to)
+    }
+
+    #[test]
+    fn the_golden_pairing_flow_decides() {
+        let request = PairingRequest::parse(REQUEST).unwrap();
+        assert_eq!(request.scopes.len(), 4);
+        match decide(&request, APPROVAL, NOW).unwrap() {
+            PairingState::Approved { device_id, credential, scopes } => {
+                assert!(device_id.starts_with("dev_"));
+                assert_eq!(credential.rotation_due_at, "2027-02-24T14:00:10Z");
+                assert_eq!(scopes, ["status.read", "notifications.receive", "commands.execute"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // The denial fixture answers its own request, not the golden one.
+        let denied_request = PairingRequest { id: "pr_00000000-0000-4000-8000-000000000078".into(), code: "psc_EXAMPLE_ONLY_code_0010".into(), scopes: vec!["status.read".into()], expires_at: "2026-12-26T14:08:00Z".into() };
+        assert_eq!(decide(&denied_request, DENIED, NOW), Ok(PairingState::Denied));
+        // The same approval, answered after both messages ran out, is only an expiry.
+        assert_eq!(decide(&request, APPROVAL, "2026-12-27T00:00:00Z"), Ok(PairingState::Expired));
+    }
+
+    #[test]
+    fn nothing_beyond_the_request_is_ever_granted() {
+        let request = PairingRequest::parse(REQUEST).unwrap();
+        // An approved scope that was never requested.
+        let more = mutated(APPROVAL, "\"notifications.receive\"", "\"mcp.invoke.write\"");
+        assert_eq!(decide(&request, &more, NOW), Err(Error::ScopeEscalation));
+        // The master token, dressed as a device credential.
+        let master = mutated(APPROVAL, "\"is_master_token\": false", "\"is_master_token\": true");
+        assert_eq!(decide(&request, &master, NOW), Err(Error::MasterToken));
+        // An answer to somebody else's request.
+        let other = mutated(APPROVAL, "000000000065", "000000000099");
+        assert_eq!(decide(&request, &other, NOW), Err(Error::IdMismatch));
+    }
+
+    #[test]
+    fn a_denial_carries_no_credential() {
+        let request = PairingRequest { id: "pr_00000000-0000-4000-8000-000000000078".into(), code: "psc_EXAMPLE_ONLY_code_0010".into(), scopes: vec!["status.read".into()], expires_at: "2026-12-26T14:08:00Z".into() };
+        let dressed = mutated(DENIED, "\"device_id\": null", "\"device_id\": \"dev_x\"");
+        assert_eq!(decide(&request, &dressed, NOW), Err(Error::BadEnvelope));
+    }
+
+    #[test]
+    fn writes_need_every_gate() {
+        let identity = McpIdentity::parse(IDENTITY).unwrap();
+        assert!(!identity.write_allowed && !identity.revoked);
+        assert!(identity.scopes.iter().any(|(n, r)| n == "mcp.invoke.read" && r == "read"));
+        let cfg = Config::default().phone;
+        assert!(!cfg.mcp_enabled && !cfg.mcp_allow_write, "off until the user pairs a phone");
+        let open = PhoneCfg { mcp_enabled: true, mcp_allow_write: true };
+        // This identity grants no write, so even with both settings on nothing writes.
+        assert!(!identity.write_scope(&open, "mcp.invoke.write"));
+        let writing = McpIdentity { write_allowed: true, scopes: vec![("mcp.invoke.write".into(), "write".into())], ..identity.clone() };
+        assert!(writing.write_scope(&open, "mcp.invoke.write"));
+        assert!(!writing.write_scope(&cfg, "mcp.invoke.write"));
+        // A revoked, or master-token, identity is never parsed into a writer at all.
+        let master = mutated(IDENTITY, "\"is_master_token\": false", "\"is_master_token\": true");
+        assert_eq!(McpIdentity::parse(&master), Err(Error::MasterToken));
+    }
+
+    #[test]
+    fn a_scanned_code_carries_no_secret() {
+        let ok = parse_scanned(r#"{"pairing_code":"psc_EXAMPLE_ONLY_code_0001","expires_at":"2026-12-26T14:05:00Z"}"#).unwrap();
+        assert_eq!(ok.pairing_code, "psc_EXAMPLE_ONLY_code_0001");
+        assert_eq!(parse_scanned(r#"{"pairing_code":"psc_x","secret":"nope"}"#), Err(Error::SecretInQr));
+        assert_eq!(parse_scanned(r#"{"pairing_code":"psc_x","master_token":"nope"}"#), Err(Error::SecretInQr));
+        assert_eq!(parse_scanned("psc_EXAMPLE_ONLY_code_0001"), Err(Error::BadQr));
+        assert_eq!(parse_scanned(r#"{"other":"psc_x"}"#), Err(Error::BadQr));
+    }
+}
