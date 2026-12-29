@@ -201,7 +201,7 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
 
 /// Size in units of the interface, before scaling.
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
-    match w {
+    let (w, h) = match w {
         What::Island(i) => bar::size(st, sh, ctx, *i),
         What::Home => home::size(st, ctx),
         What::Player => home::player_size(st),
@@ -221,7 +221,11 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(640.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
         What::Welcome(_) => welcome::SIZE,
-    }
+    };
+    // A panel never runs off the screen it opens on. The sizes above are made for an ordinary
+    // screen; on a phone-width one, or in a narrow window, they would overflow, so they give
+    // way to the screen. On an ordinary screen this changes nothing.
+    (w.min((ctx.w - 24.0).max(1.0)), h.min((ctx.h - 24.0).max(1.0)))
 }
 
 /// Whether one simply takes the place of the other, as colours under a moving pointer do.
@@ -332,5 +336,43 @@ mod tests {
         assert_eq!((change(&plain, &words), change(&words, &pill(&st, 1))), (Change::Content, Change::Content));
         st.track.as_mut().unwrap().position = 1.5;
         assert_eq!(change(&words, &pill(&st, 2)), Change::InPlace);
+    }
+    #[test]
+    fn no_panel_runs_off_a_phone_width_screen() {
+        use smooth_core::config::Island;
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let st = State::new(Default::default(), look);
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let panels = [
+            What::Home,
+            What::Player,
+            What::Calendar,
+            What::Start,
+            What::StartFolder(1),
+            What::Code,
+            What::Clips,
+            What::Update,
+            What::Switcher,
+            What::Quick(Quick::Main),
+            What::Widget(Island::Memory),
+            What::Widget(Island::Wallpaper),
+            What::Weather,
+            What::Note,
+            What::Tip("hello".into()),
+            What::Settings(Page::General),
+            What::Welcome(0),
+            What::Menu(Menu::Bar),
+        ];
+        for (w, h) in [(320.0, 568.0), (360.0, 740.0), (390.0, 844.0), (240.0, 320.0)] {
+            let ctx = Ctx { apps: 0, monitor: 0, w, h };
+            for p in &panels {
+                let (pw, ph) = size(&st, &sh, ctx, p);
+                assert!(pw <= w - 24.0 + 0.01 && ph <= h - 24.0 + 0.01, "{p:?} is {pw}x{ph} on {w}x{h}");
+            }
+        }
+        // And on an ordinary screen the panels keep the size they were made at.
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        assert_eq!(size(&st, &sh, ctx, &What::Welcome(0)), welcome::SIZE);
+        assert_eq!(size(&st, &sh, ctx, &What::Home).0, 456.0);
     }
 }

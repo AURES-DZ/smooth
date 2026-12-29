@@ -68,9 +68,11 @@ pub fn draw(ui: &mut Ui) {
     s.take = super::bar::offered(st);
     s.alt = about(st, n, t.to == To::Flash).unwrap_or(Act::None);
     face(ui, t, rect(16.0, 16.0, 36.0, 36.0));
-    ui.text(&n.app, rect(X, 13.0, WORDS - 58.0, 17.0), 11.5, 400, c.faint);
-    ui.headline(if n.title.is_empty() { &n.app } else { &n.title }, n.source.as_deref(), rect(X, 31.0, WORDS, 20.0), 13.5);
-    ui.p.text(&n.body, rect(X, TOP, WORDS, a.h - TOP - 14.0), TextStyle { size: 12.5, weight: 400, align: Align::Left, color: c.dim, wrap: true });
+    // The card may be narrower than W on a small screen; the words follow the card.
+    let words = (a.w - X - 18.0).max(40.0);
+    ui.text(&n.app, rect(X, 13.0, (words - 58.0).max(1.0), 17.0), 11.5, 400, c.faint);
+    ui.headline(if n.title.is_empty() { &n.app } else { &n.title }, n.source.as_deref(), rect(X, 31.0, words, 20.0), 13.5);
+    ui.p.text(&n.body, rect(X, TOP, words, a.h - TOP - 14.0), TextStyle { size: 12.5, weight: 400, align: Align::Left, color: c.dim, wrap: true });
     if let Some((label, name, act, w)) = extra(ui.p.shared(), t) {
         ui.button(rect(a.w - w - 14.0, a.h - 42.0, w, 28.0), None, &label, Kind::Normal, act).label = name.into();
     }
