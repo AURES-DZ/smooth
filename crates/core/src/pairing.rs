@@ -71,11 +71,7 @@ fn text(v: &serde_json::Value, key: &'static str) -> Result<String, Error> {
     field(v, key).and_then(|x| x.as_str().map(str::to_owned).ok_or(Error::Missing(key)))
 }
 fn texts(v: &serde_json::Value, key: &'static str) -> Result<Vec<String>, Error> {
-    field(v, key)?
-        .as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
-        .filter(|a: &Vec<String>| !a.is_empty())
-        .ok_or(Error::Missing(key))
+    field(v, key)?.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).filter(|a: &Vec<String>| !a.is_empty()).ok_or(Error::Missing(key))
 }
 /// Both stamps are UTC `…Z` of the same shape, so the later one sorts later.
 fn past(stamp: &str, now: &str) -> bool {
@@ -179,11 +175,7 @@ impl McpIdentity {
             })
             .filter(|a: &Vec<_>| !a.is_empty())
             .ok_or(Error::Missing("scopes"))?;
-        Ok(McpIdentity {
-            write_allowed: p.get("write_allowed").and_then(|x| x.as_bool()).unwrap_or(false),
-            revoked: p.get("revoked_at").is_some_and(|r| !r.is_null()),
-            scopes,
-        })
+        Ok(McpIdentity { write_allowed: p.get("write_allowed").and_then(|x| x.as_bool()).unwrap_or(false), revoked: p.get("revoked_at").is_some_and(|r| !r.is_null()), scopes })
     }
     /// A write needs every gate open at once: the user turned MCP on, the user allowed
     /// writes, the phone granted them, and the scope is a standing write scope.
@@ -243,7 +235,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // The denial fixture answers its own request, not the golden one.
-        let denied_request = PairingRequest { id: "pr_00000000-0000-4000-8000-000000000078".into(), code: "psc_EXAMPLE_ONLY_code_0010".into(), scopes: vec!["status.read".into()], expires_at: "2026-12-26T14:08:00Z".into() };
+        let denied_request = PairingRequest {
+            id: "pr_00000000-0000-4000-8000-000000000078".into(),
+            code: "psc_EXAMPLE_ONLY_code_0010".into(),
+            scopes: vec!["status.read".into()],
+            expires_at: "2026-12-26T14:08:00Z".into(),
+        };
         assert_eq!(decide(&denied_request, DENIED, NOW), Ok(PairingState::Denied));
         // The same approval, answered after both messages ran out, is only an expiry.
         assert_eq!(decide(&request, APPROVAL, "2026-12-27T00:00:00Z"), Ok(PairingState::Expired));
@@ -265,7 +262,12 @@ mod tests {
 
     #[test]
     fn a_denial_carries_no_credential() {
-        let request = PairingRequest { id: "pr_00000000-0000-4000-8000-000000000078".into(), code: "psc_EXAMPLE_ONLY_code_0010".into(), scopes: vec!["status.read".into()], expires_at: "2026-12-26T14:08:00Z".into() };
+        let request = PairingRequest {
+            id: "pr_00000000-0000-4000-8000-000000000078".into(),
+            code: "psc_EXAMPLE_ONLY_code_0010".into(),
+            scopes: vec!["status.read".into()],
+            expires_at: "2026-12-26T14:08:00Z".into(),
+        };
         let dressed = mutated(DENIED, "\"device_id\": null", "\"device_id\": \"dev_x\"");
         assert_eq!(decide(&request, &dressed, NOW), Err(Error::BadEnvelope));
     }

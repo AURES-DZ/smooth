@@ -1,0 +1,323 @@
+//! Policy core for the Phone Server link: which commands may run, what of a
+//! notification may be displayed, and how duplicate or stale events are
+//! rejected. Pure logic from the contract fixtures; no networking and no
+//! Windows-specific storage lives here.
+
+use crate::device::Registration;
+use crate::pairing::{Envelope, Error};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::VecDeque;
+
+fn payload(raw: &str, kind: &str) -> Result<Value, Error> {
+    Envelope::parse(raw, kind)
+}
+
+fn live(expires_at: &str, now: &str) -> bool {
+    now < expires_at
+}
+
+/// A command the phone asks Smooth to run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Command {
+    pub id: String,
+    pub device_id: String,
+    pub action: String,
+    pub required_scope: String,
+    pub expires_at: String,
+    /// Only when the dashboard explicitly confirmed a `commands.execute` action.
+    pub confirmed_by: Option<String>,
+}
+
+impl Command {
+    pub fn parse(raw: &str) -> Result<Command, Error> {
+        let v = payload(raw, "DesktopCommand")?;
+        #[derive(Deserialize)]
+        struct Confirmation {
+            confirmed_by: String,
+            channel: String,
+            confirmed_at: String,
+        }
+        #[derive(Deserialize)]
+        struct CmdPayload {
+            command_id: String,
+            device_id: String,
+            action: String,
+            required_scope: String,
+            expires_at: String,
+            confirmation: Option<Confirmation>,
+        }
+        let p: CmdPayload = serde_json::from_value(v).map_err(|_| Error::BadEnvelope)?;
+        let confirmed_by = p.confirmation.and_then(|c| (c.channel == "dashboard" && !c.confirmed_by.is_empty() && !c.confirmed_at.is_empty()).then_some(c.confirmed_by));
+        Ok(Command { id: p.command_id, device_id: p.device_id, action: p.action, required_scope: p.required_scope, expires_at: p.expires_at, confirmed_by })
+    }
+    /// Every gate at once: live registration, unexpired command, standing scope,
+    /// allowlisted action, and explicit dashboard confirmation for sensitive scopes.
+    pub fn allowed(&self, reg: &Registration, now: &str) -> bool {
+        if !reg.active(now) || !live(&self.expires_at, now) {
+            return false;
+        }
+        if !reg.standing_scope(now, &self.required_scope) || !reg.allows_action(now, &self.action) {
+            return false;
+        }
+        if self.required_scope == "commands.execute" {
+            self.confirmed_by.is_some()
+        } else {
+            true
+        }
+    }
+}
+
+/// Only these fields may be shown in Smooth, never in an audit or OS notification.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotificationView {
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notification {
+    pub event_id: String,
+    pub origin: String,
+    pub hop: i64,
+    pub max_hops: i64,
+    pub expires_at: String,
+    pub mode: String,
+    pub receiver_opt_in: bool,
+    pub dropped: bool,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+}
+
+impl Notification {
+    pub fn parse(raw: &str) -> Result<Notification, Error> {
+        let v = payload(raw, "NotificationEvent")?;
+        #[derive(Deserialize)]
+        struct Privacy {
+            mode: String,
+            receiver_opt_in: bool,
+        }
+        #[derive(Deserialize)]
+        struct Redaction {
+            dropped: bool,
+        }
+        #[derive(Deserialize)]
+        struct Payload {
+            event_id: String,
+            origin: String,
+            hop: i64,
+            max_hops: i64,
+            expires_at: String,
+            privacy: Privacy,
+            redaction: Redaction,
+            app_name: String,
+            title: String,
+            body: String,
+        }
+        let p: Payload = serde_json::from_value(v).map_err(|_| Error::BadEnvelope)?;
+        Ok(Notification {
+            event_id: p.event_id,
+            origin: p.origin,
+            hop: p.hop,
+            max_hops: p.max_hops,
+            expires_at: p.expires_at,
+            mode: p.privacy.mode,
+            receiver_opt_in: p.privacy.receiver_opt_in,
+            dropped: p.redaction.dropped,
+            app_name: p.app_name,
+            title: p.title,
+            body: p.body,
+        })
+    }
+    /// The loop, expiry, opt-in and redaction gates before anything is shown.
+    /// A desktop-origin event never comes back to the desktop.
+    pub fn view(&self, now: &str) -> Option<NotificationView> {
+        if self.origin == "desktop" || self.hop >= self.max_hops || !live(&self.expires_at, now) || !self.receiver_opt_in || self.dropped {
+            return None;
+        }
+        let (title, body) = match self.mode.as_str() {
+            "off" => return None,
+            "app_only" => (String::new(), String::new()),
+            "title_only" => (self.title.clone(), String::new()),
+            "full" => (self.title.clone(), self.body.clone()),
+            _ => return None,
+        };
+        Some(NotificationView { app_name: self.app_name.clone(), title, body, mode: self.mode.clone() })
+    }
+}
+
+/// A bounded in-memory replay guard for event IDs.
+#[derive(Debug)]
+pub struct ReplayGuard {
+    seen: VecDeque<String>,
+    cap: usize,
+}
+
+impl Default for ReplayGuard {
+    fn default() -> Self {
+        Self::with_capacity(1024)
+    }
+}
+
+impl ReplayGuard {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self { seen: VecDeque::new(), cap: cap.max(1) }
+    }
+    /// True if the event is new; false on a duplicate.
+    pub fn accept(&mut self, id: &str) -> bool {
+        if self.seen.iter().any(|s| s == id) {
+            return false;
+        }
+        if self.seen.len() == self.cap {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(id.to_owned());
+        true
+    }
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+}
+
+/// An acknowledgement, including duplicates and rejections.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ack {
+    pub event_id: String,
+    pub status: String,
+    pub error_code: Option<String>,
+}
+
+impl Ack {
+    pub fn parse(raw: &str) -> Result<Ack, Error> {
+        let v = payload(raw, "EventAck")?;
+        #[derive(Deserialize)]
+        struct Payload {
+            event_id: String,
+            status: String,
+            error_code: Option<String>,
+        }
+        let p: Payload = serde_json::from_value(v).map_err(|_| Error::BadEnvelope)?;
+        Ok(Ack { event_id: p.event_id, status: p.status, error_code: p.error_code })
+    }
+    pub fn accepted(&self) -> bool {
+        self.status == "accepted"
+    }
+    pub fn duplicate(&self) -> bool {
+        self.status == "duplicate"
+    }
+}
+
+/// A protocol error. Its message is never logged with secrets or notification content.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhoneError {
+    pub code: String,
+    pub retryable: bool,
+}
+
+impl PhoneError {
+    pub fn parse(raw: &str) -> Result<PhoneError, Error> {
+        let v = payload(raw, "Error")?;
+        #[derive(Deserialize)]
+        struct Payload {
+            code: String,
+            retryable: bool,
+        }
+        let p: Payload = serde_json::from_value(v).map_err(|_| Error::BadEnvelope)?;
+        Ok(PhoneError { code: p.code, retryable: p.retryable })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REG: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/device_registration.json");
+    const REG_REVOKED: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/device_registration_revoked.json");
+    const DISMISS: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/desktop_command.json");
+    const CLEAR: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/desktop_command_clear.json");
+    const MEDIA: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/desktop_command_media_transport.json");
+    const STATUS: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/desktop_command_status_get.json");
+    const RESTORE: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/desktop_command_taskbar_restore.json");
+    const NOTE: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/notification_event.json");
+    const NOTE_DESKTOP: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/notification_event_desktop.json");
+    const NOTE_FULL: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/notification_event_full.json");
+    const ACK: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/event_ack.json");
+    const ACK_DUP: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/event_ack_duplicate.json");
+    const ACK_REJ: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/event_ack_rejected.json");
+    const ERR: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/error.json");
+    const ERR_REPLAY: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/error_replay_detected.json");
+    const ERR_PROTO: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/error_unsupported_protocol.json");
+    const NOW: &str = "2026-12-26T14:01:00Z";
+    const LATER: &str = "2026-12-26T14:05:30Z";
+
+    fn mutated(fixture: &str, change: &str, to: &str) -> String {
+        assert!(fixture.contains(change), "fixture drifted: {change}");
+        fixture.replace(change, to)
+    }
+
+    #[test]
+    fn golden_commands_clear_every_gate() {
+        let reg = Registration::parse(REG).unwrap();
+        for fixture in [DISMISS, CLEAR, MEDIA, STATUS, RESTORE] {
+            let c = Command::parse(fixture).unwrap();
+            assert!(c.allowed(&reg, NOW), "{} should be allowed", c.action);
+        }
+        // Expired commands and a revoked registration allow nothing.
+        assert!(!Command::parse(DISMISS).unwrap().allowed(&reg, "2026-12-26T14:03:00Z"));
+        let revoked = Registration::parse(REG_REVOKED).unwrap();
+        assert!(!Command::parse(STATUS).unwrap().allowed(&revoked, LATER));
+    }
+
+    #[test]
+    fn sensitive_commands_need_explicit_dashboard_confirmation() {
+        let reg = Registration::parse(REG).unwrap();
+        let unconfirmed = mutated(RESTORE, "\"channel\": \"dashboard\"", "\"channel\": \"phone\"");
+        let c = Command::parse(&unconfirmed).unwrap();
+        assert_eq!(c.confirmed_by, None);
+        assert!(!c.allowed(&reg, NOW));
+    }
+
+    #[test]
+    fn notification_privacy_gates_hold() {
+        let n = Notification::parse(NOTE).unwrap();
+        let view = n.view(NOW).unwrap();
+        assert_eq!(view.mode, "title_only");
+        assert_eq!(view.title, "Example Chat");
+        assert!(view.body.is_empty());
+        // A message with a body in title_only mode still cannot show the body.
+        let leak = mutated(NOTE, "\"body\": \"\"", "\"body\": \"private\"");
+        assert!(Notification::parse(&leak).unwrap().view(NOW).unwrap().body.is_empty());
+        // Desktop-origin events never loop back.
+        assert_eq!(Notification::parse(NOTE_DESKTOP).unwrap().view(NOW), None);
+        // Full mode is shown only with opt-in.
+        assert_eq!(Notification::parse(NOTE_FULL).unwrap().view(NOW).unwrap().body, "Synthetic example message");
+        let no_opt = mutated(NOTE_FULL, "\"receiver_opt_in\": true", "\"receiver_opt_in\": false");
+        assert_eq!(Notification::parse(&no_opt).unwrap().view(NOW), None);
+        let too_many_hops = mutated(NOTE, "\"hop\": 1", "\"hop\": 2");
+        assert_eq!(Notification::parse(&too_many_hops).unwrap().view(NOW), None);
+    }
+
+    #[test]
+    fn replay_guard_is_bounded() {
+        let mut g = ReplayGuard::with_capacity(2);
+        assert!(g.accept("evt_1"));
+        assert!(g.accept("evt_2"));
+        assert!(!g.accept("evt_1"));
+        assert!(g.accept("evt_3")); // evicts evt_1
+        assert_eq!(g.len(), 2);
+        assert!(g.accept("evt_1"));
+    }
+
+    #[test]
+    fn acks_and_errors_from_the_edge_case_fixtures() {
+        assert!(Ack::parse(ACK).unwrap().accepted());
+        assert!(Ack::parse(ACK_DUP).unwrap().duplicate());
+        assert_eq!(Ack::parse(ACK_REJ).unwrap().status, "expired");
+        assert_eq!(PhoneError::parse(ERR).unwrap().code, "scope_denied");
+        assert_eq!(PhoneError::parse(ERR_REPLAY).unwrap().code, "replay_detected");
+        assert_eq!(PhoneError::parse(ERR_PROTO).unwrap().code, "unsupported_protocol");
+    }
+}

@@ -47,6 +47,7 @@ struct Constraints {
 pub struct Scope {
     pub name: String,
     pub risk: String,
+    pub packages: Vec<String>,
     pub allowed_actions: Vec<String>,
     pub rate_per_minute: Option<u64>,
     pub expires_at: String,
@@ -65,10 +66,18 @@ impl Scope {
             revoked_at: Option<String>,
         }
         let p: ScopePayload = serde_json::from_value(v).map_err(|_| Error::BadEnvelope)?;
-        Ok(Scope { allowed_actions: p.constraints.allowed_actions, rate_per_minute: p.constraints.rate_per_minute, name: p.name, risk: p.risk, expires_at: p.expires_at, revoked_at: p.revoked_at })
+        Ok(Scope {
+            packages: p.constraints.packages,
+            allowed_actions: p.constraints.allowed_actions,
+            rate_per_minute: p.constraints.rate_per_minute,
+            name: p.name,
+            risk: p.risk,
+            expires_at: p.expires_at,
+            revoked_at: p.revoked_at,
+        })
     }
     fn from_raw(name: String, risk: String, constraints: Constraints, expires_at: String, revoked_at: Option<String>) -> Scope {
-        Scope { name, risk, allowed_actions: constraints.allowed_actions, rate_per_minute: constraints.rate_per_minute, expires_at, revoked_at }
+        Scope { name, risk, packages: constraints.packages, allowed_actions: constraints.allowed_actions, rate_per_minute: constraints.rate_per_minute, expires_at, revoked_at }
     }
     /// A scope is standing while it has not been revoked and not expired.
     pub fn standing(&self, now: &str) -> bool {
@@ -251,7 +260,7 @@ mod tests {
         assert!(r.active(NOW));
         assert!(r.standing_scope(NOW, "status.read"));
         assert!(!r.allows_action(NOW, "taskbar.restore")); // commands.execute not present
-        // After it, nothing is standing or allowed.
+                                                           // After it, nothing is standing or allowed.
         assert!(!r.active(LATER));
         assert!(!r.standing_scope(LATER, "status.read"));
         assert!(!r.standing_scope(LATER, "commands.execute"));
