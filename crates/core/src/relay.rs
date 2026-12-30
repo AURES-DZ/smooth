@@ -284,6 +284,7 @@ impl CommandResult {
 pub struct PhoneSnapshot {
     pub device_id: String,
     pub captured_at: String,
+    pub expires_at: String,
     pub stale_after_seconds: i64,
     pub phone_name: String,
     pub connectivity: String,
@@ -323,6 +324,7 @@ impl PhoneSnapshot {
         struct Payload {
             device_id: String,
             captured_at: String,
+            expires_at: String,
             stale_after_seconds: i64,
             phone: PhoneInfo,
             connectivity: Connectivity,
@@ -334,6 +336,7 @@ impl PhoneSnapshot {
         Ok(PhoneSnapshot {
             device_id: p.device_id,
             captured_at: p.captured_at,
+            expires_at: p.expires_at,
             stale_after_seconds: p.stale_after_seconds,
             phone_name: p.phone.name,
             connectivity: p.connectivity.state,
@@ -346,12 +349,12 @@ impl PhoneSnapshot {
             capabilities: p.capabilities,
         })
     }
-    /// The snapshot is stale once `stale_after_seconds` passed since capture.
-    /// Unparseable timestamps are stale: an unverifiable snapshot must never
-    /// be treated as fresh (fail-closed, like `DesktopSnapshot::stale`).
+    /// The snapshot is stale once `stale_after_seconds` passed since capture
+    /// or once `expires_at` is reached. Unparseable timestamps are stale:
+    /// an unverifiable snapshot must never be treated as fresh (fail-closed).
     pub fn stale(&self, now: &str) -> bool {
-        match (epoch_secs(&self.captured_at), epoch_secs(now)) {
-            (Some(at), Some(n)) => n >= at + self.stale_after_seconds,
+        match (epoch_secs(&self.captured_at), epoch_secs(&self.expires_at), epoch_secs(now)) {
+            (Some(at), Some(exp), Some(n)) => n >= at + self.stale_after_seconds || n >= exp,
             _ => true,
         }
     }
@@ -628,6 +631,11 @@ mod tests {
         assert!(s.control_available());
         // Fail-closed: an unparseable `now` must never read as fresh.
         assert!(s.stale("not-a-timestamp"));
+        // An earlier `expires_at` also makes the snapshot stale.
+        let mut early = PhoneSnapshot { expires_at: "2026-12-26T14:01:10Z".into(), ..s.clone() };
+        assert!(early.stale("2026-12-26T14:01:20Z"));
+        early.expires_at = "not-a-timestamp".into();
+        assert!(early.stale("2026-12-26T14:01:20Z"));
     }
 
     #[test]
