@@ -8,6 +8,7 @@
 //! refuses anything carrying a secret.
 
 use crate::config::PhoneCfg;
+use crate::device::epoch_secs;
 use serde::Deserialize;
 use std::fmt;
 
@@ -26,6 +27,8 @@ pub enum Error {
     IdMismatch,
     SecretInQr,
     BadQr,
+    AlreadyUsed,
+    TicketTooLong,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -39,6 +42,8 @@ impl fmt::Display for Error {
             Error::IdMismatch => write!(f, "the approval answers a different request"),
             Error::SecretInQr => write!(f, "a pairing code never carries a secret"),
             Error::BadQr => write!(f, "not a pairing code"),
+            Error::AlreadyUsed => write!(f, "a pairing ticket works once"),
+            Error::TicketTooLong => write!(f, "a pairing ticket lives at most 300 seconds"),
         }
     }
 }
@@ -206,6 +211,111 @@ pub fn parse_scanned(text: &str) -> Result<ScannedCode, Error> {
     Ok(ScannedCode { pairing_code: code.to_owned(), expires_at: obj.get("expires_at").and_then(|x| x.as_str()).map(str::to_owned) })
 }
 
+/// The payload the desktop puts inside its QR code (D-QR): the short-lived
+/// pairing ticket and its expiry, never a secret or master token.
+pub fn display_qr(request: &PairingRequest) -> Result<String, Error> {
+    if !request.code.starts_with("psc_") {
+        return Err(Error::BadQr);
+    }
+    let payload = serde_json::json!({
+        "pairing_code": request.code,
+        "expires_at": request.expires_at,
+    })
+    .to_string();
+    if payload.len() > QR_MAX || crate::qr::code(&payload).is_none() {
+        return Err(Error::BadQr);
+    }
+    Ok(payload)
+}
+
+/// Paste-code entry is the desktop's primary path (D-QR). It accepts either
+/// the QR JSON payload or a bare `psc_` ticket code, and nothing else.
+pub fn parse_pasted(text: &str) -> Result<ScannedCode, Error> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(Error::BadQr);
+    }
+    if trimmed.starts_with('{') {
+        return parse_scanned(trimmed);
+    }
+    if trimmed.len() > 128 || !trimmed.starts_with("psc_") || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err(Error::BadQr);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if ["secret", "master", "password", "credential"].iter().any(|k| lower.contains(k)) {
+        return Err(Error::SecretInQr);
+    }
+    Ok(ScannedCode { pairing_code: trimmed.to_owned(), expires_at: None })
+}
+
+/// What the desktop shows while a pairing ticket is open.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PairingStatus {
+    Pending,
+    Approved { device_id: String, credential: Credential, scopes: Vec<String> },
+    Denied,
+    Expired,
+}
+
+/// Desktop-side pairing session: displays/accepts the ticket, never
+/// self-approves, and spends the code on the first answer, denial or expiry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairingSession {
+    pub request: PairingRequest,
+    pub status: PairingStatus,
+    code_spent: bool,
+}
+
+impl PairingSession {
+    /// A fresh ticket must expire within 300 seconds (acceptance §3) and is
+    /// already expired once `now` reaches `expires_at`.
+    pub fn start(request: PairingRequest, now: &str) -> Result<PairingSession, Error> {
+        let expires = epoch_secs(&request.expires_at).ok_or(Error::BadEnvelope)?;
+        let current = epoch_secs(now).ok_or(Error::BadEnvelope)?;
+        if !request.code.starts_with("psc_") {
+            return Err(Error::BadQr);
+        }
+        if expires <= current {
+            return Ok(PairingSession { request, status: PairingStatus::Expired, code_spent: true });
+        }
+        if expires - current > 300 {
+            return Err(Error::TicketTooLong);
+        }
+        display_qr(&request)?;
+        Ok(PairingSession { request, status: PairingStatus::Pending, code_spent: false })
+    }
+
+    /// Advances the clock: an unanswered ticket expires and its code is void.
+    pub fn tick(&mut self, now: &str) {
+        if self.status == PairingStatus::Pending && past(&self.request.expires_at, now) {
+            self.status = PairingStatus::Expired;
+            self.code_spent = true;
+        }
+    }
+
+    /// Records the phone's explicit answer. A second answer, or any answer to
+    /// an expired/denied ticket, is refused with [`Error::AlreadyUsed`].
+    pub fn answer(&mut self, approval_text: &str, now: &str) -> Result<&PairingStatus, Error> {
+        self.tick(now);
+        if self.code_spent || self.status != PairingStatus::Pending {
+            return Err(Error::AlreadyUsed);
+        }
+        let next = match decide(&self.request, approval_text, now)? {
+            PairingState::Approved { device_id, credential, scopes } => PairingStatus::Approved { device_id, credential, scopes },
+            PairingState::Denied => PairingStatus::Denied,
+            PairingState::Expired => PairingStatus::Expired,
+        };
+        self.status = next;
+        self.code_spent = true;
+        Ok(&self.status)
+    }
+
+    /// True only while the ticket is still open for an explicit answer.
+    pub fn can_pair(&self, now: &str) -> bool {
+        self.status == PairingStatus::Pending && !past(&self.request.expires_at, now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +398,61 @@ mod tests {
         // A revoked, or master-token, identity is never parsed into a writer at all.
         let master = mutated(IDENTITY, "\"is_master_token\": false", "\"is_master_token\": true");
         assert_eq!(McpIdentity::parse(&master), Err(Error::MasterToken));
+    }
+
+    #[test]
+    fn dqr_desktop_displays_a_secret_free_qr_and_accepts_paste() {
+        let request = PairingRequest::parse(REQUEST).unwrap();
+        let payload = display_qr(&request).unwrap();
+        assert!(payload.len() <= 858);
+        assert!(crate::qr::code(&payload).is_some());
+        let scanned = parse_scanned(&payload).unwrap();
+        assert_eq!(scanned.pairing_code, request.code);
+        assert_eq!(scanned.expires_at.as_deref(), Some("2026-12-26T14:05:00Z"));
+        // Paste entry works with the bare ticket code as well as the QR JSON.
+        assert_eq!(parse_pasted(&request.code).unwrap().pairing_code, request.code);
+        assert_eq!(parse_pasted(&payload).unwrap().pairing_code, request.code);
+        assert_eq!(parse_pasted("pscred_secret"), Err(Error::BadQr));
+        assert_eq!(parse_pasted("psc_master_token"), Err(Error::SecretInQr));
+        assert_eq!(parse_pasted(""), Err(Error::BadQr));
+    }
+
+    #[test]
+    fn dqr_session_is_single_use_and_expires_the_code() {
+        let request = PairingRequest::parse(REQUEST).unwrap();
+        // 240 seconds left: inside the 300-second ticket ceiling.
+        let mut session = PairingSession::start(request.clone(), NOW).unwrap();
+        assert!(session.can_pair(NOW));
+        assert_eq!(
+            session.answer(APPROVAL, NOW).unwrap(),
+            &PairingStatus::Approved {
+                device_id: "dev_00000000-0000-4000-8000-0000000000c9".into(),
+                credential: Credential { id: "cred_00000000-0000-4000-8000-0000000000ca".into(), expires_at: "2027-03-26T14:00:10Z".into(), rotation_due_at: "2027-02-24T14:00:10Z".into() },
+                scopes: vec!["status.read".into(), "notifications.receive".into(), "commands.execute".into()],
+            }
+        );
+        // No retry with the same code, even if the same approval is replayed.
+        assert_eq!(session.answer(APPROVAL, NOW), Err(Error::AlreadyUsed));
+        assert!(!session.can_pair(NOW));
+        // Nothing auto-approves: a fresh session stays pending until answered.
+        let pending = PairingSession::start(request.clone(), NOW).unwrap();
+        assert_eq!(pending.status, PairingStatus::Pending);
+        // A ticket longer than 300 seconds, or already expired, never opens.
+        assert_eq!(PairingSession::start(request.clone(), "2026-12-26T13:59:00Z"), Err(Error::TicketTooLong));
+        let mut late = PairingSession::start(request, NOW).unwrap();
+        late.tick("2026-12-26T14:05:01Z");
+        assert_eq!(late.status, PairingStatus::Expired);
+        assert_eq!(late.answer(APPROVAL, "2026-12-26T14:05:01Z"), Err(Error::AlreadyUsed));
+        // A denial is final for the ticket as well.
+        let denied_request = PairingRequest {
+            id: "pr_00000000-0000-4000-8000-000000000078".into(),
+            code: "psc_EXAMPLE_ONLY_code_0010".into(),
+            scopes: vec!["status.read".into()],
+            expires_at: "2026-12-26T14:08:00Z".into(),
+        };
+        let mut denied = PairingSession::start(denied_request, "2026-12-26T14:04:00Z").unwrap();
+        assert_eq!(denied.answer(DENIED, "2026-12-26T14:04:30Z").unwrap(), &PairingStatus::Denied);
+        assert_eq!(denied.answer(DENIED, "2026-12-26T14:04:30Z"), Err(Error::AlreadyUsed));
     }
 
     #[test]
