@@ -25,10 +25,14 @@ pub(crate) fn epoch_secs(stamp: &str) -> Option<i64> {
 }
 
 /// A revocation stamp still counts as in the future while it is after `now`.
+/// An unverifiable timestamp fails closed (treated as revoked / not active).
 fn not_yet(revoked: Option<&str>, now: &str) -> bool {
     match revoked {
-        None => true,
-        Some(r) => r > now,
+        None => epoch_secs(now).is_some(),
+        Some(r) => match (epoch_secs(r), epoch_secs(now)) {
+            (Some(rv), Some(n)) => n < rv,
+            _ => false,
+        },
     }
 }
 
@@ -80,8 +84,12 @@ impl Scope {
         Scope { name, risk, packages: constraints.packages, allowed_actions: constraints.allowed_actions, rate_per_minute: constraints.rate_per_minute, expires_at, revoked_at }
     }
     /// A scope is standing while it has not been revoked and not expired.
+    /// Unparseable timestamps fail closed.
     pub fn standing(&self, now: &str) -> bool {
-        not_yet(self.revoked_at.as_deref(), now) && now < self.expires_at.as_str()
+        match (epoch_secs(&self.expires_at), epoch_secs(now)) {
+            (Some(exp), Some(n)) => not_yet(self.revoked_at.as_deref(), now) && n < exp,
+            _ => false,
+        }
     }
     /// Only a `sensitive` scope's allowlist can name an action.
     pub fn allows_action(&self, action: &str) -> bool {
@@ -135,8 +143,12 @@ impl Registration {
         })
     }
     /// The registration is live while it has not been revoked and not expired.
+    /// Unparseable timestamps fail closed.
     pub fn active(&self, now: &str) -> bool {
-        not_yet(self.revoked_at.as_deref(), now) && now < self.expires_at.as_str()
+        match (epoch_secs(&self.expires_at), epoch_secs(now)) {
+            (Some(exp), Some(n)) => not_yet(self.revoked_at.as_deref(), now) && n < exp,
+            _ => false,
+        }
     }
     pub fn standing_scope(&self, now: &str, name: &str) -> bool {
         self.scopes.iter().any(|s| s.name == name && s.standing(now))
@@ -222,8 +234,12 @@ impl Heartbeat {
         Ok(Heartbeat { device_id: p.device_id, sequence: p.sequence, state: p.state, expires_at: p.expires_at })
     }
     /// A heartbeat is live while it has not expired.
+    /// Unparseable timestamps fail closed.
     pub fn active(&self, now: &str) -> bool {
-        now < self.expires_at.as_str()
+        match (epoch_secs(&self.expires_at), epoch_secs(now)) {
+            (Some(exp), Some(n)) => n < exp,
+            _ => false,
+        }
     }
 }
 
@@ -293,5 +309,34 @@ mod tests {
         assert_eq!(h.state, "degraded");
         assert!(h.active(NOW));
         assert!(!h.active(LATER)); // expires at 14:04
+    }
+
+    #[test]
+    fn malformed_timestamps_fail_closed_for_active_and_standing() {
+        let reg = Registration::parse(REG).unwrap();
+        assert!(!reg.active("not-a-timestamp"));
+        assert!(!reg.standing_scope("not-a-timestamp", "status.read"));
+        assert!(!reg.allows_action("not-a-timestamp", "status.get"));
+
+        let scope = Scope::parse(SCOPE).unwrap();
+        assert!(!scope.standing("not-a-timestamp"));
+
+        let mut bad_exp = reg.clone();
+        bad_exp.expires_at = "bad".into();
+        assert!(!bad_exp.active(NOW));
+
+        let mut bad_rev = reg.clone();
+        bad_rev.revoked_at = Some("bad".into());
+        assert!(!bad_rev.active(NOW)); // unverifiable revocation => fail closed
+
+        let mut bad_scope_exp = scope.clone();
+        bad_scope_exp.expires_at = "bad".into();
+        assert!(!bad_scope_exp.standing(NOW));
+
+        let hb = Heartbeat::parse(HB_DEGRADED).unwrap();
+        assert!(!hb.active("not-a-timestamp"));
+        let mut bad_hb = hb.clone();
+        bad_hb.expires_at = "bad".into();
+        assert!(!bad_hb.active(NOW));
     }
 }
