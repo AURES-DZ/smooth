@@ -193,7 +193,8 @@ impl Connection {
     pub fn stale(&self, now: &str) -> bool {
         match (epoch_secs(&self.last_heartbeat_at), epoch_secs(now)) {
             (Some(hb), Some(at)) => at >= hb + self.stale_after_seconds as i64,
-            _ => false,
+            // Fail-closed: an unverifiable timestamp is never fresh.
+            _ => true,
         }
     }
 }
@@ -282,6 +283,8 @@ mod tests {
         assert_eq!(c.state, "connected");
         assert!(!c.stale(NOW));
         assert!(c.stale("2026-12-26T14:02:00Z")); // last heartbeat 14:00:30 + 90s
+        // Fail-closed: an unparseable `now` must never read as fresh.
+        assert!(c.stale("not-a-timestamp"));
     }
 
     #[test]

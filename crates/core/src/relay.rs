@@ -343,10 +343,12 @@ impl PhoneSnapshot {
         })
     }
     /// The snapshot is stale once `stale_after_seconds` passed since capture.
+    /// Unparseable timestamps are stale: an unverifiable snapshot must never
+    /// be treated as fresh (fail-closed, like `DesktopSnapshot::stale`).
     pub fn stale(&self, now: &str) -> bool {
         match (epoch_secs(&self.captured_at), epoch_secs(now)) {
             (Some(at), Some(n)) => n >= at + self.stale_after_seconds,
-            _ => false,
+            _ => true,
         }
     }
     /// The phone offers nothing interactive until it reports itself online
@@ -597,6 +599,8 @@ mod tests {
         assert!(!s.relay_enabled && s.relay_mode == "off");
         assert!(!s.mcp_enabled && !s.mcp_write_allowed);
         assert!(s.control_available());
+        // Fail-closed: an unparseable `now` must never read as fresh.
+        assert!(s.stale("not-a-timestamp"));
     }
 
     #[test]
