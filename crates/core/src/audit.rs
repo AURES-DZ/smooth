@@ -135,9 +135,10 @@ impl AuditRecord {
         format!("sha256:{}", sha256_hex(canonical_json(&self.body).as_bytes()))
     }
 
-    /// The record's own hash matches its body and its metadata has no content.
+    /// The record's own hash matches its body and no part of the payload
+    /// (not just `metadata`) carries notification or secret content.
     pub fn verified(&self) -> bool {
-        self.record_hash == self.expected_hash() && content_free(&self.metadata)
+        self.record_hash == self.expected_hash() && content_free(&self.body)
     }
 }
 
@@ -199,6 +200,21 @@ mod tests {
         let rehashed = AuditRecord::parse(&patched).unwrap();
         assert_eq!(rehashed.record_hash, rehashed.expected_hash());
         assert!(rehashed.metadata.get("body").is_some());
+        assert!(!rehashed.verified());
+    }
+
+    #[test]
+    fn content_outside_metadata_is_also_refused() {
+        // A content key placed directly in the payload (not under `metadata`)
+        // is hashed into `body`, so checking only `metadata` would leak it.
+        let injected = mutated(AUDIT, "\"prev_hash\": null", "\"body\": \"private message\", \"prev_hash\": null");
+        let mut record = AuditRecord::parse(&injected).unwrap();
+        let old_hash = record.record_hash.clone();
+        record.record_hash = record.expected_hash();
+        let patched = injected.replace(&old_hash, &record.record_hash);
+        let rehashed = AuditRecord::parse(&patched).unwrap();
+        assert_eq!(rehashed.record_hash, rehashed.expected_hash());
+        assert!(rehashed.body.get("body").is_some());
         assert!(!rehashed.verified());
     }
 }
