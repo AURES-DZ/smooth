@@ -145,7 +145,7 @@ pub fn decide(request: &PairingRequest, approval_text: &str, now: &str) -> Resul
                 return Err(Error::ScopeEscalation);
             }
             let cred = field(&p, "credential")?;
-            if cred.get("is_master_token").and_then(|x| x.as_bool()) == Some(true) {
+            if cred.get("is_master_token").and_then(|x| x.as_bool()) != Some(false) {
                 return Err(Error::MasterToken);
             }
             Ok(PairingState::Approved {
@@ -168,7 +168,7 @@ pub struct McpIdentity {
 impl McpIdentity {
     pub fn parse(raw: &str) -> Result<McpIdentity, Error> {
         let p = Envelope::parse(raw, "MCPIdentity")?;
-        if p.get("is_master_token").and_then(|x| x.as_bool()) == Some(true) || text(&p, "credential_kind")? != "device_scoped" {
+        if p.get("is_master_token").and_then(|x| x.as_bool()) != Some(false) || text(&p, "credential_kind")? != "device_scoped" {
             return Err(Error::MasterToken);
         }
         if text(&p, "issuer")? != "phoneserver" || text(&p, "audience")? != "phoneserver-mcp" {
@@ -379,6 +379,9 @@ mod tests {
         // The master token, dressed as a device credential.
         let master = mutated(APPROVAL, "\"is_master_token\": false", "\"is_master_token\": true");
         assert_eq!(decide(&request, &master, NOW), Err(Error::MasterToken));
+        // Unproven is not a device credential either: missing/non-bool fails closed.
+        let unproven = mutated(APPROVAL, "\"is_master_token\": false", "\"is_master_token\": null");
+        assert_eq!(decide(&request, &unproven, NOW), Err(Error::MasterToken));
         // An answer to somebody else's request.
         let other = mutated(APPROVAL, "000000000065", "000000000099");
         assert_eq!(decide(&request, &other, NOW), Err(Error::IdMismatch));
@@ -415,6 +418,8 @@ mod tests {
         // A revoked, or master-token, identity is never parsed into a writer at all.
         let master = mutated(IDENTITY, "\"is_master_token\": false", "\"is_master_token\": true");
         assert_eq!(McpIdentity::parse(&master), Err(Error::MasterToken));
+        let unproven = mutated(IDENTITY, "\"is_master_token\": false", "\"is_master_token\": null");
+        assert_eq!(McpIdentity::parse(&unproven), Err(Error::MasterToken));
         // The identity must stay bound to its desktop device.
         let wrong_subject = mutated(IDENTITY, "\"subject\": \"desktop:dev_00000000-0000-4000-8000-0000000000c9\"", "\"subject\": \"desktop:dev_other\"");
         assert_eq!(McpIdentity::parse(&wrong_subject), Err(Error::BadEnvelope));

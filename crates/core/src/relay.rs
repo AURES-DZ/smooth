@@ -57,7 +57,7 @@ impl Command {
     /// Every gate at once: live registration, unexpired command, standing scope,
     /// allowlisted action, and explicit dashboard confirmation for sensitive scopes.
     pub fn allowed(&self, reg: &Registration, now: &str) -> bool {
-        if !reg.active(now) || !live(&self.expires_at, now) {
+        if self.device_id != reg.device_id || !reg.active(now) || !live(&self.expires_at, now) {
             return false;
         }
         if !reg.standing_scope(now, &self.required_scope) || !reg.allows_action(now, &self.action) {
@@ -535,6 +535,13 @@ mod tests {
         assert!(!Command::parse(DISMISS).unwrap().allowed(&reg, "2026-12-26T14:03:00Z"));
         let revoked = Registration::parse(REG_REVOKED).unwrap();
         assert!(!Command::parse(STATUS).unwrap().allowed(&revoked, LATER));
+    }
+
+    #[test]
+    fn a_command_for_another_device_is_refused() {
+        let reg = Registration::parse(REG).unwrap();
+        let other = mutated(STATUS, "dev_00000000-0000-4000-8000-0000000000c9", "dev_00000000-0000-4000-8000-000000000099");
+        assert!(!Command::parse(&other).unwrap().allowed(&reg, NOW));
     }
 
     #[test]
