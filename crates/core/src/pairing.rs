@@ -78,9 +78,13 @@ fn text(v: &serde_json::Value, key: &'static str) -> Result<String, Error> {
 fn texts(v: &serde_json::Value, key: &'static str) -> Result<Vec<String>, Error> {
     field(v, key)?.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).filter(|a: &Vec<String>| !a.is_empty()).ok_or(Error::Missing(key))
 }
-/// Both stamps are UTC `…Z` of the same shape, so the later one sorts later.
+/// Both stamps are UTC `…Z` of the same shape; treat an unverifiable stamp as
+/// expired (fail-closed) so a malformed expiry never keeps a ticket alive.
 fn past(stamp: &str, now: &str) -> bool {
-    stamp.len() >= 20 && stamp.ends_with('Z') && stamp <= now
+    match (epoch_secs(stamp), epoch_secs(now)) {
+        (Some(s), Some(n)) => n >= s,
+        _ => true,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -463,5 +467,23 @@ mod tests {
         assert_eq!(parse_scanned(r#"{"pairing_code":"psc_x","master_token":"nope"}"#), Err(Error::SecretInQr));
         assert_eq!(parse_scanned("psc_EXAMPLE_ONLY_code_0001"), Err(Error::BadQr));
         assert_eq!(parse_scanned(r#"{"other":"psc_x"}"#), Err(Error::BadQr));
+    }
+
+    #[test]
+    fn malformed_expiry_fails_closed() {
+        let request = PairingRequest {
+            id: "pr_00000000-0000-4000-8000-000000000078".into(),
+            code: "psc_EXAMPLE_ONLY_code_0010".into(),
+            scopes: vec!["status.read".into()],
+            expires_at: "not-a-timestamp".into(),
+        };
+        // A malformed expiry must never keep a ticket alive.
+        assert!(!PairingSession { request: request.clone(), status: PairingStatus::Pending, code_spent: false }.can_pair(NOW));
+        let mut s = PairingSession { request: request.clone(), status: PairingStatus::Pending, code_spent: false };
+        s.tick(NOW);
+        assert_eq!(s.status, PairingStatus::Expired);
+        // decide() also fails closed on malformed expiry.
+        let denied = DENIED;
+        assert_eq!(decide(&request, denied, NOW), Ok(PairingState::Expired));
     }
 }
