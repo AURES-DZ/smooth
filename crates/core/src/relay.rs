@@ -443,9 +443,12 @@ impl DesktopSnapshot {
         }
     }
     /// v1 keeps notification bodies out of the snapshot; a body-bearing
-    /// snapshot is never shown or forwarded.
+    /// snapshot is never shown or forwarded. The contract requires
+    /// `notification_bodies_included == false` in v1, so this is always
+    /// false here (fail-closed): a snapshot claiming bodies are included
+    /// is a non-conformant leak, not permission to show them.
     pub fn may_show_bodies(&self) -> bool {
-        self.notification_bodies_included
+        false
     }
 }
 
@@ -655,7 +658,8 @@ mod tests {
         assert!(!d.stale("2026-12-26T14:01:20Z"));
         assert!(d.stale("2026-12-26T14:01:30Z"));
         let leak = mutated(DESKTOP_SNAPSHOT, "\"notification_bodies_included\": false", "\"notification_bodies_included\": true");
-        assert!(DesktopSnapshot::parse(&leak).unwrap().may_show_bodies());
+        // v1 must never show bodies: a body-bearing snapshot is a leak, not permission.
+        assert!(!DesktopSnapshot::parse(&leak).unwrap().may_show_bodies());
     }
 
     #[test]
