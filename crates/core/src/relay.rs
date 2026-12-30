@@ -136,9 +136,10 @@ impl Notification {
         })
     }
     /// The loop, expiry, opt-in and redaction gates before anything is shown.
-    /// A desktop-origin event never comes back to the desktop.
+    /// Only a valid phone-origin event at a positive hop may reach the desktop;
+    /// unknown origins and invalid hops fail closed.
     pub fn view(&self, now: &str) -> Option<NotificationView> {
-        if self.origin == "desktop" || self.hop >= self.max_hops || !live(&self.expires_at, now) || !self.receiver_opt_in || self.dropped {
+        if self.origin != "phone" || self.hop < 1 || self.hop >= self.max_hops || !live(&self.expires_at, now) || !self.receiver_opt_in || self.dropped {
             return None;
         }
         let (title, body) = match self.mode.as_str() {
@@ -578,6 +579,11 @@ mod tests {
         assert_eq!(Notification::parse(&no_opt).unwrap().view(NOW), None);
         let too_many_hops = mutated(NOTE, "\"hop\": 1", "\"hop\": 2");
         assert_eq!(Notification::parse(&too_many_hops).unwrap().view(NOW), None);
+        // Fail closed on unknown origins and invalid hop counts.
+        let unknown_origin = mutated(NOTE, "\"origin\": \"phone\"", "\"origin\": \"unknown\"");
+        assert_eq!(Notification::parse(&unknown_origin).unwrap().view(NOW), None);
+        let zero_hop = mutated(NOTE, "\"hop\": 1", "\"hop\": 0");
+        assert_eq!(Notification::parse(&zero_hop).unwrap().view(NOW), None);
     }
 
     #[test]
