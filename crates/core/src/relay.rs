@@ -356,6 +356,130 @@ impl PhoneSnapshot {
     }
 }
 
+/// The desktop side snapshot the phone dashboard reads. Bodies stay off by default.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DesktopSnapshot {
+    pub snapshot_id: String,
+    pub device_id: String,
+    pub captured_at: String,
+    pub expires_at: String,
+    pub stale_after_seconds: i64,
+    pub app_version: String,
+    pub guard_active: bool,
+    pub taskbar_hidden: bool,
+    pub restore_available: bool,
+    pub notifications_unread: i64,
+    pub notification_bodies_included: bool,
+    pub islands: Vec<(String, bool)>,
+    pub capabilities: Vec<String>,
+}
+
+impl DesktopSnapshot {
+    pub fn parse(raw: &str) -> Result<DesktopSnapshot, Error> {
+        let v = payload(raw, "DesktopSnapshot")?;
+        #[derive(Deserialize)]
+        struct Taskbar {
+            guard_active: bool,
+            hidden: bool,
+            restore_available: bool,
+        }
+        #[derive(Deserialize)]
+        struct Notifications {
+            unread: i64,
+        }
+        #[derive(Deserialize)]
+        struct Island {
+            id: String,
+            enabled: bool,
+        }
+        #[derive(Deserialize)]
+        struct Redaction {
+            notification_bodies_included: bool,
+        }
+        #[derive(Deserialize)]
+        struct Payload {
+            snapshot_id: String,
+            device_id: String,
+            captured_at: String,
+            expires_at: String,
+            stale_after_seconds: i64,
+            app_version: String,
+            taskbar: Taskbar,
+            notifications: Notifications,
+            islands: Vec<Island>,
+            capabilities: Vec<String>,
+            redaction: Redaction,
+        }
+        let p: Payload = serde_json::from_value(v).map_err(|_| Error::BadEnvelope)?;
+        Ok(DesktopSnapshot {
+            snapshot_id: p.snapshot_id,
+            device_id: p.device_id,
+            captured_at: p.captured_at,
+            expires_at: p.expires_at,
+            stale_after_seconds: p.stale_after_seconds,
+            app_version: p.app_version,
+            guard_active: p.taskbar.guard_active,
+            taskbar_hidden: p.taskbar.hidden,
+            restore_available: p.taskbar.restore_available,
+            notifications_unread: p.notifications.unread,
+            notification_bodies_included: p.redaction.notification_bodies_included,
+            islands: p.islands.into_iter().map(|i| (i.id, i.enabled)).collect(),
+            capabilities: p.capabilities,
+        })
+    }
+    pub fn stale(&self, now: &str) -> bool {
+        match (epoch_secs(&self.captured_at), epoch_secs(now)) {
+            (Some(at), Some(n)) => n >= at + self.stale_after_seconds || now >= self.expires_at.as_str(),
+            _ => true,
+        }
+    }
+    /// v1 keeps notification bodies out of the snapshot; a body-bearing
+    /// snapshot is never shown or forwarded.
+    pub fn may_show_bodies(&self) -> bool {
+        self.notification_bodies_included
+    }
+}
+
+/// A heartbeat: one sequence number, a state and an expiry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heartbeat {
+    pub id: String,
+    pub device_id: String,
+    pub sequence: i64,
+    pub connection_id: String,
+    pub state: String,
+    pub expires_at: String,
+}
+
+impl Heartbeat {
+    pub fn parse(raw: &str) -> Result<Heartbeat, Error> {
+        let v = payload(raw, "Heartbeat")?;
+        #[derive(Deserialize)]
+        struct Payload {
+            heartbeat_id: String,
+            device_id: String,
+            sequence: i64,
+            connection_id: String,
+            state: String,
+            expires_at: String,
+        }
+        let p: Payload = serde_json::from_value(v).map_err(|_| Error::BadEnvelope)?;
+        Ok(Heartbeat { id: p.heartbeat_id, device_id: p.device_id, sequence: p.sequence, connection_id: p.connection_id, state: p.state, expires_at: p.expires_at })
+    }
+    pub fn expired(&self, now: &str) -> bool {
+        match epoch_secs(&self.expires_at) {
+            Some(exp) => epoch_secs(now).is_some_and(|n| n >= exp),
+            None => true,
+        }
+    }
+    pub fn connected(&self) -> bool {
+        self.state == "connected"
+    }
+    pub fn degraded(&self) -> bool {
+        self.state == "degraded"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +504,9 @@ mod tests {
     const RESULT_DENIED: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/command_result_denied.json");
     const RESULT_UNSUPPORTED: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/command_result_unsupported.json");
     const SNAPSHOT: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/phone_snapshot.json");
+    const DESKTOP_SNAPSHOT: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/desktop_snapshot.json");
+    const HEARTBEAT: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/heartbeat.json");
+    const HEARTBEAT_DEGRADED: &str = include_str!("../../../docs/fixtures/phoneserver-smooth/v1/heartbeat_degraded.json");
     const NOW: &str = "2026-12-26T14:01:00Z";
     const LATER: &str = "2026-12-26T14:05:30Z";
 
@@ -470,5 +597,32 @@ mod tests {
         assert!(!s.relay_enabled && s.relay_mode == "off");
         assert!(!s.mcp_enabled && !s.mcp_write_allowed);
         assert!(s.control_available());
+    }
+
+    #[test]
+    fn desktop_snapshot_keeps_bodies_off_and_expires() {
+        let d = DesktopSnapshot::parse(DESKTOP_SNAPSHOT).unwrap();
+        assert_eq!(d.device_id, "dev_00000000-0000-4000-8000-0000000000c9");
+        assert!(d.guard_active && !d.taskbar_hidden && d.restore_available);
+        assert!(!d.may_show_bodies());
+        assert_eq!(d.islands.iter().find(|(id, _)| id == "phone").map(|(_, on)| *on), Some(false));
+        assert!(!d.stale("2026-12-26T14:01:20Z"));
+        assert!(d.stale("2026-12-26T14:01:30Z"));
+        let leak = mutated(DESKTOP_SNAPSHOT, "\"notification_bodies_included\": false", "\"notification_bodies_included\": true");
+        assert!(DesktopSnapshot::parse(&leak).unwrap().may_show_bodies());
+    }
+
+    #[test]
+    fn heartbeats_report_connected_degraded_and_expiry() {
+        let hb = Heartbeat::parse(HEARTBEAT).unwrap();
+        let degraded = Heartbeat::parse(HEARTBEAT_DEGRADED).unwrap();
+        assert!(hb.connected() && !hb.degraded());
+        assert!(degraded.degraded());
+        assert_eq!(hb.sequence, 1);
+        assert_eq!(degraded.sequence, 4);
+        assert!(!hb.expired("2026-12-26T14:01:59Z"));
+        assert!(hb.expired("2026-12-26T14:02:00Z"));
+        assert!(!degraded.expired("2026-12-26T14:03:59Z"));
+        assert!(degraded.expired("2026-12-26T14:04:00Z"));
     }
 }
