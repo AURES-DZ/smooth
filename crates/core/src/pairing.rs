@@ -174,6 +174,10 @@ impl McpIdentity {
         if text(&p, "issuer")? != "phoneserver" || text(&p, "audience")? != "phoneserver-mcp" {
             return Err(Error::BadEnvelope);
         }
+        let device_id = text(&p, "device_id")?;
+        if text(&p, "subject")? != format!("desktop:{device_id}") {
+            return Err(Error::BadEnvelope);
+        }
         let scopes = field(&p, "scopes")?
             .as_array()
             .map(|a| {
@@ -187,9 +191,15 @@ impl McpIdentity {
         Ok(McpIdentity { write_allowed: p.get("write_allowed").and_then(|x| x.as_bool()).unwrap_or(false), revoked: p.get("revoked_at").is_some_and(|r| !r.is_null()), scopes })
     }
     /// A write needs every gate open at once: the user turned MCP on, the user allowed
-    /// writes, the phone granted them, and the scope is a standing write scope.
+    /// writes, the phone granted them, and the requested scope is the single known
+    /// write scope (`mcp.write`). Unknown or read scopes never grant a write.
     pub fn write_scope(&self, cfg: &PhoneCfg, scope: &str) -> bool {
-        cfg.mcp_enabled && cfg.mcp_allow_write && self.write_allowed && !self.revoked && self.scopes.iter().any(|(n, risk)| n == scope && risk == "write")
+        scope == "mcp.write"
+            && cfg.mcp_enabled
+            && cfg.mcp_allow_write
+            && self.write_allowed
+            && !self.revoked
+            && self.scopes.iter().any(|(n, risk)| n == "mcp.write" && risk == "write")
     }
 }
 
@@ -395,13 +405,19 @@ mod tests {
         assert!(!cfg.mcp_enabled && !cfg.mcp_allow_write, "off until the user pairs a phone");
         let open = PhoneCfg { mcp_enabled: true, mcp_allow_write: true };
         // This identity grants no write, so even with both settings on nothing writes.
-        assert!(!identity.write_scope(&open, "mcp.invoke.write"));
-        let writing = McpIdentity { write_allowed: true, scopes: vec![("mcp.invoke.write".into(), "write".into())], ..identity.clone() };
-        assert!(writing.write_scope(&open, "mcp.invoke.write"));
-        assert!(!writing.write_scope(&cfg, "mcp.invoke.write"));
+        assert!(!identity.write_scope(&open, "mcp.write"));
+        let writing = McpIdentity { write_allowed: true, scopes: vec![("mcp.write".into(), "write".into())], ..identity.clone() };
+        assert!(writing.write_scope(&open, "mcp.write"));
+        assert!(!writing.write_scope(&cfg, "mcp.write"));
+        // Unknown or non-write scopes never grant a write, even with a write scope present.
+        assert!(!writing.write_scope(&open, "mcp.invoke.write"));
+        assert!(!writing.write_scope(&open, "status.read"));
         // A revoked, or master-token, identity is never parsed into a writer at all.
         let master = mutated(IDENTITY, "\"is_master_token\": false", "\"is_master_token\": true");
         assert_eq!(McpIdentity::parse(&master), Err(Error::MasterToken));
+        // The identity must stay bound to its desktop device.
+        let wrong_subject = mutated(IDENTITY, "\"subject\": \"desktop:dev_00000000-0000-4000-8000-0000000000c9\"", "\"subject\": \"desktop:dev_other\"");
+        assert_eq!(McpIdentity::parse(&wrong_subject), Err(Error::BadEnvelope));
     }
 
     #[test]
