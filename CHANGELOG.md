@@ -3,9 +3,34 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.1
+
+### Fixed
+
+- Notifications show in the pill at once again. In 0.7.0 they could come many seconds late, or only with the next one.
+- A click on a notification of Discord, and of many other programs made with Electron, leads to the chat it is about. Until
+  now it only brought their window to the front.
+
 ## 0.7.0
 
-Not released yet. This is what is in so far; more is on its way.
+Nearly all of this was proposed, sent in or reported by you: 773 pull requests and 563 issues were gone through for it. Most of what is new
+is off until you switch it on, so Smooth looks as before, and the settings have a search field to find it.
+
+### In short
+
+- The bar can stand upright at the left or the right edge, has a left and a right end next to its middle, and can be one strip of glass.
+- Smooth speaks 40 languages. Arabic and Persian are laid out from right to left.
+- The battery in percent, the batteries of Bluetooth devices, an island for the graphics card, and a compact form of everything that is
+  measured.
+- The pill can show the words of the song, a finished download, Caps Lock and a reminder before an event.
+- Start has folders, a list with letters, three sizes and three places to open. Win+X opens the tools of Windows.
+- Apps on the bar show badges and the progress of a copy, take files dropped on them, and can have an icon for every window.
+- Virtual desktops on the bar, touch everywhere, and more ways to use Alt+Tab.
+- Text from a picture, QR codes for links, and a clipboard list that is encrypted on the disk.
+- A calendar panel, a second calendar such as the lunar one, a stopwatch, and the weather hour by hour.
+- Settings can go into a file for another PC, there is a version for ARM, and Smooth calms down while Windows saves energy.
+- The taskbar of Windows should no longer flash on a second screen, and maximized windows follow when the bar moves.
+- It is still one file of 4 MB, and does next to nothing while nothing happens.
 
 ### New
 
@@ -245,7 +270,7 @@ Not released yet. This is what is in so far; more is on its way.
 - The search also finds the services of Windows, the Run window and "Show desktop".
 - What you pin to the Windows taskbar shows up on the bar at once.
 - In a menu, typing a letter goes to the next entry that begins with it.
-- The program file is smaller than that of 0.6, although there is a lot more in it.
+- The program file is as large as that of 0.6, although there is a lot more in it.
 - Text that looks like an access key or a private key is no longer remembered when you copy it. Can be switched off under Settings →
   Privacy.
 - The space key, or a click on the picture, shows a copied thing with all the room there is.
