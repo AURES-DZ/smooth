@@ -201,10 +201,11 @@ impl Connection {
         })
     }
     /// The connection is stale once the last heartbeat is older than
-    /// `stale_after_seconds`.
+    /// `stale_after_seconds` or once `expires_at` is reached.
+    /// Unparseable timestamps fail closed.
     pub fn stale(&self, now: &str) -> bool {
-        match (epoch_secs(&self.last_heartbeat_at), epoch_secs(now)) {
-            (Some(hb), Some(at)) => at >= hb + self.stale_after_seconds as i64,
+        match (epoch_secs(&self.last_heartbeat_at), epoch_secs(&self.expires_at), epoch_secs(now)) {
+            (Some(hb), Some(exp), Some(at)) => at >= hb + self.stale_after_seconds as i64 || at >= exp,
             // Fail-closed: an unverifiable timestamp is never fresh.
             _ => true,
         }
@@ -301,6 +302,12 @@ mod tests {
         assert!(c.stale("2026-12-26T14:02:00Z")); // last heartbeat 14:00:30 + 90s
         // Fail-closed: an unparseable `now` must never read as fresh.
         assert!(c.stale("not-a-timestamp"));
+        // Expiry also makes the connection stale, even with a fresh heartbeat.
+        let mut early = c.clone();
+        early.expires_at = "2026-12-26T14:01:10Z".into();
+        assert!(early.stale("2026-12-26T14:01:10Z"));
+        early.expires_at = "not-a-timestamp".into();
+        assert!(early.stale("2026-12-26T14:01:00Z"));
     }
 
     #[test]
