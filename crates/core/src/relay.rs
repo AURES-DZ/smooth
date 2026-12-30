@@ -14,7 +14,10 @@ fn payload(raw: &str, kind: &str) -> Result<Value, Error> {
 }
 
 fn live(expires_at: &str, now: &str) -> bool {
-    now < expires_at
+    match (epoch_secs(expires_at), epoch_secs(now)) {
+        (Some(exp), Some(n)) => n < exp,
+        _ => false, // fail-closed: unverifiable expiry is never live
+    }
 }
 
 /// A command the phone asks Smooth to run.
@@ -430,8 +433,8 @@ impl DesktopSnapshot {
         })
     }
     pub fn stale(&self, now: &str) -> bool {
-        match (epoch_secs(&self.captured_at), epoch_secs(now)) {
-            (Some(at), Some(n)) => n >= at + self.stale_after_seconds || now >= self.expires_at.as_str(),
+        match (epoch_secs(&self.captured_at), epoch_secs(now), epoch_secs(&self.expires_at)) {
+            (Some(at), Some(n), Some(exp)) => n >= at + self.stale_after_seconds || n >= exp,
             _ => true,
         }
     }
@@ -528,6 +531,24 @@ mod tests {
         assert!(!Command::parse(DISMISS).unwrap().allowed(&reg, "2026-12-26T14:03:00Z"));
         let revoked = Registration::parse(REG_REVOKED).unwrap();
         assert!(!Command::parse(STATUS).unwrap().allowed(&revoked, LATER));
+    }
+
+    #[test]
+    fn malformed_expiry_fails_closed_for_command_notification_and_snapshot() {
+        let reg = Registration::parse(REG).unwrap();
+        let mut bad_cmd = Command::parse(STATUS).unwrap();
+        bad_cmd.expires_at = "not-a-timestamp".into();
+        assert!(!bad_cmd.allowed(&reg, NOW));
+        assert!(!bad_cmd.allowed(&reg, "not-a-timestamp"));
+
+        let mut n = Notification::parse(NOTE).unwrap();
+        n.expires_at = "not-a-timestamp".into();
+        assert_eq!(n.view(NOW), None);
+
+        let mut d = DesktopSnapshot::parse(DESKTOP_SNAPSHOT).unwrap();
+        assert!(!d.stale("2026-12-26T14:01:20Z"));
+        d.expires_at = "not-a-timestamp".into();
+        assert!(d.stale("2026-12-26T14:01:20Z"));
     }
 
     #[test]
